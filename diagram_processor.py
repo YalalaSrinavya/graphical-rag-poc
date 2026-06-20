@@ -3,17 +3,29 @@ Image embedding and multimodal reasoning utilities.
 Generates embeddings for sequence diagrams and coordinates with LLM.
 """
 import base64
+import json
+import re
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
-import hashlib
+
+import requests
 
 try:
     from PIL import Image
     import pytesseract
-except ImportError:
-    print("Warning: PIL and pytesseract not installed. Image processing will use mock implementations.")
+except ImportError:  # pragma: no cover
+    Image = None
+    pytesseract = None
+    print("Warning: PIL and pytesseract not installed. OCR will be skipped.")
 
-from config import MAX_IMAGE_SIZE, SUPPORTED_IMAGE_FORMATS, EMBEDDING_DIMENSION
+from config import (
+    MAX_IMAGE_SIZE,
+    SUPPORTED_IMAGE_FORMATS,
+    OLLAMA_BASE_URL,
+    VISION_MODEL,
+    USE_VISION_METADATA,
+)
+from embeddings import embed_text
 
 
 class DiagramProcessor:
@@ -42,105 +54,129 @@ class DiagramProcessor:
         return True, "Valid"
 
     def extract_text_from_image(self, image_path: str) -> str:
-        """
-        Extract text from diagram using OCR (pytesseract).
-        
-        For POC, returns mock extracted text.
-        In production: Use Tesseract or cloud OCR APIs.
-        """
+        """Extract text from a diagram using OCR (pytesseract), if available."""
+        if Image is None or pytesseract is None:
+            return ""
         try:
             img = Image.open(image_path)
-            # Resize to avoid OCR slowdown
             img.thumbnail(MAX_IMAGE_SIZE)
-            text = pytesseract.image_to_string(img)
-            return text.strip()
+            return pytesseract.image_to_string(img).strip()
         except Exception as e:
-            print(f"Warning: Could not extract text from {image_path}: {e}")
-            # Return mock structured text for demo
-            return """
-            PhonePe Checkout Flow
-            Actors: User, App, Bank API, Payment Gateway
-            Steps:
-            1. User opens app
-            2. User selects payment method
-            3. App requests bank details
-            4. Bank API validates credentials
-            5. Payment Gateway processes transaction
-            6. Success confirmation sent to user
-            """
+            print(f"Warning: OCR unavailable for {image_path}: {e}")
+            return ""
 
     def generate_image_embedding(self, image_path: str) -> List[float]:
         """
-        Generate a multimodal embedding for the diagram image.
-        
-        Mock implementation: Creates a deterministic embedding based on file content.
-        
-        Production implementation options:
-        1. CLIP model:
-           from transformers import CLIPProcessor, CLIPModel
-           model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
-           processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
-           image = Image.open(image_path)
-           inputs = processor(images=image, return_tensors="pt")
-           outputs = model(**inputs)
-           embedding = outputs.image_embeds[0].detach().numpy().tolist()
-        
-        2. Llama-Vision via Ollama:
-           Use the embedding endpoint from the model
+        Generate a semantic embedding to index the diagram for retrieval.
+
+        We embed the textual content of the diagram (OCR text, falling back to
+        the file name) using the local Ollama embedding model. This keeps the
+        image and metadata collections in the same vector space and makes
+        similarity meaningful (unlike the previous hash-based placeholder).
         """
-        try:
-            with open(image_path, 'rb') as f:
-                file_content = f.read()
-            
-            # Create deterministic embedding from file hash
-            hash_obj = hashlib.sha256(file_content)
-            hash_digest = hash_obj.digest()
-            
-            embedding = []
-            for i in range(0, len(hash_digest), 2):
-                if i + 1 < len(hash_digest):
-                    val = (hash_digest[i] + hash_digest[i + 1]) / 512.0
-                    embedding.append(val - 0.5)
-            
-            # Pad to EMBEDDING_DIMENSION
-            if len(embedding) < EMBEDDING_DIMENSION:
-                embedding.extend([0.0] * (EMBEDDING_DIMENSION - len(embedding)))
-            else:
-                embedding = embedding[:EMBEDDING_DIMENSION]
-            
-            return embedding
-        except Exception as e:
-            print(f"Error generating embedding: {e}")
-            return [0.0] * EMBEDDING_DIMENSION
+        text = self.extract_text_from_image(image_path)
+        if not text:
+            text = Path(image_path).stem.replace("_", " ")
+        return embed_text(text)
 
     def extract_metadata(self, image_path: str) -> Dict:
         """
-        Extract structured metadata from sequence diagram.
-        
-        Returns:
-            {
-                "title": "PhonePe Checkout Flow",
-                "actors": ["User", "App", "Bank API", "Payment Gateway"],
-                "steps_count": 6,
-                "critical_components": ["Bank API", "Payment Gateway"],
-                "sequence_steps": [
-                    {"num": 1, "from": "User", "to": "App", "action": "..."},
-                    ...
-                ]
-            }
+        Extract structured metadata from a sequence diagram.
+
+        Strategy:
+          1. If USE_VISION_METADATA, ask the local vision model (LLaVA) to read
+             the diagram and emit structured JSON.
+          2. Fall back to OCR/heuristics, then to a generic skeleton.
         """
+        if USE_VISION_METADATA:
+            vision_metadata = self._extract_metadata_with_vision(image_path)
+            if vision_metadata:
+                return vision_metadata
+
         extracted_text = self.extract_text_from_image(image_path)
-        
-        # Mock: For POC, return hardcoded metadata for demo diagrams
-        # In production, use Claude/LLaVA to parse the diagram structure
-        
         if "PhonePe" in extracted_text or "phonpe" in image_path.lower():
             return self._mock_phonpe_metadata()
         elif "HDFC" in extracted_text or "hdfc" in image_path.lower():
             return self._mock_hdfc_metadata()
-        else:
-            # Generic fallback
-            return self._mock_generic_metadata(extracted_text)
+        return self._mock_generic_metadata(extracted_text)
+
+    def _extract_metadata_with_vision(self, image_path: str) -> Optional[Dict]:
+        """Use the local LLaVA vision model to parse a diagram into JSON."""
+        try:
+            image_b64 = self.image_to_base64(image_path)
+        except Exception as e:
+            print(f"Warning: could not read image for vision parsing: {e}")
+            return None
+
+        prompt = (
+            "You are reading a software sequence diagram. Extract its structure "
+            "and respond with ONLY valid JSON (no prose) using exactly this schema:\n"
+            "{\n"
+            '  "title": "...",\n'
+            '  "description": "...",\n'
+            '  "actors": ["..."],\n'
+            '  "critical_components": ["..."],\n'
+            '  "sequence_steps": [\n'
+            '    {"num": 1, "from": "...", "to": "...", "action": "...", "failure_critical": true}\n'
+            "  ]\n"
+            "}\n"
+            "List every actor and every message/step you can see, in order."
+        )
+
+        try:
+            response = requests.post(
+                f"{OLLAMA_BASE_URL}/api/generate",
+                json={
+                    "model": VISION_MODEL,
+                    "prompt": prompt,
+                    "images": [image_b64],
+                    "stream": False,
+                    "format": "json",
+                },
+                timeout=300,
+            )
+            response.raise_for_status()
+            raw = response.json().get("response", "")
+        except Exception as e:
+            print(f"Warning: vision metadata extraction failed ({e}). Falling back.")
+            return None
+
+        metadata = self._parse_metadata_json(raw)
+        if metadata and metadata.get("sequence_steps"):
+            return metadata
+        return None
+
+    @staticmethod
+    def _parse_metadata_json(raw: str) -> Optional[Dict]:
+        """Parse and normalise the JSON returned by the vision model."""
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            return None
+        try:
+            data = json.loads(match.group())
+        except json.JSONDecodeError:
+            return None
+
+        steps = []
+        for i, step in enumerate(data.get("sequence_steps", []), start=1):
+            if not isinstance(step, dict):
+                continue
+            steps.append({
+                "num": step.get("num", i),
+                "from": step.get("from", "Unknown"),
+                "to": step.get("to", "Unknown"),
+                "action": step.get("action", ""),
+                "failure_critical": bool(step.get("failure_critical", False)),
+            })
+
+        return {
+            "title": data.get("title", "Sequence Diagram"),
+            "description": data.get("description", ""),
+            "actors": data.get("actors", []),
+            "steps_count": len(steps),
+            "critical_components": data.get("critical_components", []),
+            "sequence_steps": steps,
+        }
 
     @staticmethod
     def _mock_phonpe_metadata() -> Dict:
@@ -149,7 +185,7 @@ class DiagramProcessor:
             "title": "PhonePe Checkout Flow",
             "description": "End-to-end payment checkout from app open to success",
             "actors": ["User", "PhonePe App", "Bank API", "Payment Gateway", "Card Network"],
-            "steps_count": 7,
+            "steps_count": 8,
             "critical_components": ["Bank API", "Payment Gateway", "Card Network"],
             "sequence_steps": [
                 {"num": 1, "from": "User", "to": "PhonePe App", "action": "Open PhonePe app", "failure_critical": False},

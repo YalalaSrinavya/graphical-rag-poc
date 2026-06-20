@@ -73,6 +73,37 @@ class SequenceGraphManager:
         self.db_path = db_path
         self.graph = nx.DiGraph()  # Directed graph for sequence flows
         self._init_database()
+        self._load_graph_from_db()
+
+    def _load_graph_from_db(self):
+        """Rehydrate the in-memory NetworkX graph from persisted SQLite data.
+
+        Without this, graph analysis (failure impact, dependents) only works in
+        the same process that uploaded a diagram and breaks after any restart.
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        cursor.execute(
+            "SELECT step_id, actor, action, sequence_number, can_fail, "
+            "failure_impact, dependencies FROM sequence_steps"
+        )
+        for step_id, actor, action, seq_num, can_fail, failure_impact, deps in cursor.fetchall():
+            self.graph.add_node(
+                step_id,
+                actor=actor,
+                action=action,
+                sequence_number=seq_num,
+                can_fail=bool(can_fail),
+                failure_impact=failure_impact,
+                dependencies=json.loads(deps) if deps else [],
+            )
+
+        cursor.execute("SELECT from_step, to_step, relationship_type, label FROM edges")
+        for from_step, to_step, rel_type, label in cursor.fetchall():
+            self.graph.add_edge(from_step, to_step, type=rel_type, label=label)
+
+        conn.close()
 
     def _init_database(self):
         """Initialize SQLite schema for persistence."""

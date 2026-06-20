@@ -134,6 +134,24 @@ class GraphicalRAGSystem:
         print(f"✓ Diagram indexed: {diagram_id}")
         return diagram_id
 
+    def list_diagrams(self) -> List[Dict]:
+        """List all indexed diagrams."""
+        return self.vector_db.list_diagrams()
+
+    def resolve_diagram_id(self, identifier: str) -> Optional[str]:
+        """Resolve a diagram by id or (case-insensitive) name."""
+        diagrams = self.vector_db.list_diagrams()
+        for diagram in diagrams:
+            if diagram["diagram_id"] == identifier:
+                return identifier
+        for diagram in diagrams:
+            if diagram["name"].lower() == identifier.lower():
+                return diagram["diagram_id"]
+        for diagram in diagrams:
+            if identifier.lower() in diagram["name"].lower():
+                return diagram["diagram_id"]
+        return None
+
     def query(
         self,
         question: str,
@@ -199,10 +217,6 @@ class GraphicalRAGSystem:
         print(f"  - Sequence steps: {len(sequence_steps)}")
         print(f"  - Failure scenarios: {len(failure_scenarios)}")
 
-        # Reconstruct metadata with steps for LLM
-        if "image_path" in best_diagram_info["metadata"]:
-            diagram_metadata.update(best_diagram_info["metadata"])
-
         # Step 4: Get image for multimodal reasoning
         print("\nStep 3: Preparing multimodal input for LLM...")
         image_path = diagram_metadata.get("image_path", "")
@@ -265,18 +279,69 @@ class GraphicalRAGSystem:
             return {"error": f"Diagram {diagram_id} not found"}
 
         diagram_metadata = diagram_info["metadata"]
+        steps = diagram_metadata.get("sequence_steps", [])
 
-        # Get failure scenarios
+        # 1. Deterministic, grounded impact from the knowledge graph.
+        component_lower = failed_component.lower()
+        matched_nums = [
+            step.get("num")
+            for step in steps
+            if component_lower in str(step.get("from", "")).lower()
+            or component_lower in str(step.get("to", "")).lower()
+        ]
+
+        graph_impact = {
+            "matched_steps": matched_nums,
+            "affected_steps": [],
+            "blocks_critical_path": False,
+            "total_impact_count": 0,
+        }
+        for num in matched_nums:
+            step_id = f"{diagram_id}_step_{num}"
+            if step_id not in self.graph_manager.graph:
+                continue
+            impact = self.graph_manager.analyze_failure_impact(diagram_id, step_id)
+            blocked_ids = impact["transitively_blocked_steps"]
+            blocked_nums = [
+                int(sid.split("_step_")[-1])
+                for sid in blocked_ids
+                if "_step_" in sid
+            ]
+            graph_impact["affected_steps"] = sorted(
+                set(graph_impact["affected_steps"]) | set(blocked_nums)
+            )
+            graph_impact["blocks_critical_path"] = (
+                graph_impact["blocks_critical_path"] or impact["blocks_critical_path"]
+            )
+        graph_impact["total_impact_count"] = len(graph_impact["affected_steps"])
+
+        if not matched_nums:
+            graph_impact["note"] = (
+                f"'{failed_component}' was not found among the diagram's actors/steps."
+            )
+
+        # 2. LLM narration (business impact + recovery) grounded on the above.
         failure_scenarios = self.graph_manager.get_failure_scenarios(diagram_id)
-
-        # Use LLM for structured analysis
-        impact_analysis = self.llm_client.analyze_failure_impact(
+        narrative = self.llm_client.analyze_failure_impact(
             diagram_metadata=diagram_metadata,
             failure_component=failed_component,
             failure_scenarios=failure_scenarios,
         )
 
-        return impact_analysis
+        severity = "CRITICAL" if graph_impact["blocks_critical_path"] else (
+            "HIGH" if graph_impact["total_impact_count"] else "LOW"
+        )
+
+        return {
+            "component": failed_component,
+            "affected_steps": graph_impact["affected_steps"],
+            "blocks_critical_path": graph_impact["blocks_critical_path"],
+            "total_impact_count": graph_impact["total_impact_count"],
+            "severity": narrative.get("severity", severity) if isinstance(narrative, dict) else severity,
+            "business_impact": narrative.get("business_impact", "") if isinstance(narrative, dict) else "",
+            "recovery_strategy": narrative.get("recovery_strategy", "") if isinstance(narrative, dict) else "",
+            "graph_analysis": graph_impact,
+        }
 
 
 # Singleton

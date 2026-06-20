@@ -1,9 +1,14 @@
+# Core (100% local, free stack)
 chromadb>=0.5.0
 networkx==3.2
 pillow>=10.2.0
-pytesseract==0.3.10
-anthropic>=0.7.1
 requests>=2.31.0
-sentence-transformers>=2.2.2
 numpy>=1.26.0
 python-dotenv>=1.0.0
+
+# OCR (optional fallback when the vision model isn't used).
+# Also requires the system 'tesseract' binary (apt-get install tesseract-ocr).
+pytesseract==0.3.10
+
+# Optional paid backend (only needed if LLM_PROVIDER=anthropic):
+# anthropic>=0.7.1
