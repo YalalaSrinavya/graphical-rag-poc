@@ -3,10 +3,19 @@ LLM client for reasoning over sequence diagrams.
 Integrates with Claude API, OpenAI, or local Ollama.
 """
 import json
+import re
 from typing import Dict, Optional, List
 from abc import ABC, abstractmethod
 
-from config import LLM_PROVIDER, LLM_MODEL
+import requests
+
+from config import (
+    LLM_PROVIDER,
+    LLM_MODEL,
+    OLLAMA_BASE_URL,
+    VISION_MODEL,
+    TEXT_MODEL,
+)
 
 
 class LLMClient(ABC):
@@ -173,17 +182,78 @@ Provide a JSON response with this structure:
 
 
 class OllamaClient(LLMClient):
-    """Local Ollama integration for on-device inference."""
+    """Local Ollama integration for on-device, free inference.
 
-    def __init__(self, base_url: str = "http://localhost:11434"):
-        """Initialize Ollama client."""
-        try:
-            import requests
-        except ImportError:
-            raise ImportError("requests not installed. Run: pip install requests")
-        
+    Uses two models:
+      - ``vision_model`` (e.g. llava) when a diagram image is available, so the
+        model actually *sees* the diagram.
+      - ``text_model`` (e.g. qwen2.5) for pure-text reasoning and structured
+        JSON output, which text models handle more reliably.
+    """
+
+    def __init__(
+        self,
+        base_url: str = OLLAMA_BASE_URL,
+        vision_model: str = VISION_MODEL,
+        text_model: str = TEXT_MODEL,
+    ):
         self.base_url = base_url
-        self.model = LLM_MODEL  # e.g., "llama2-vision"
+        self.vision_model = vision_model
+        self.text_model = text_model
+
+    def _generate(
+        self,
+        prompt: str,
+        model: str,
+        images: Optional[List[str]] = None,
+        timeout: int = 300,
+    ) -> str:
+        """Call Ollama's /api/generate, optionally with images for vision models."""
+        payload: Dict = {"model": model, "prompt": prompt, "stream": False}
+        if images:
+            payload["images"] = images
+        response = requests.post(
+            f"{self.base_url}/api/generate",
+            json=payload,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        return response.json().get("response", "")
+
+    def _build_context(
+        self,
+        question: str,
+        diagram_metadata: Dict,
+        failure_scenarios: List[Dict],
+    ) -> str:
+        context = f"""You are an expert system architect analyzing a sequence diagram for operational dependencies and failure impacts.
+
+DIAGRAM METADATA:
+Title: {diagram_metadata.get('title', 'Unknown')}
+Description: {diagram_metadata.get('description', '')}
+Actors: {', '.join(diagram_metadata.get('actors', []))}
+Critical Components: {', '.join(diagram_metadata.get('critical_components', []))}
+
+SEQUENCE STEPS:"""
+        for step in diagram_metadata.get('sequence_steps', []):
+            context += (
+                f"\n{step.get('num', '?')}. {step.get('from', '?')} -> "
+                f"{step.get('to', '?')}: {step.get('action', '?')}"
+            )
+        if failure_scenarios:
+            context += "\n\nKNOWN FAILURE SCENARIOS:"
+            for scenario in failure_scenarios:
+                context += (
+                    f"\n- If {scenario.get('affected_step', '?')} fails "
+                    f"({scenario.get('failure_type', '')}): impacts "
+                    f"{scenario.get('impacted_steps', [])}"
+                )
+        context += f"\n\nUSER QUESTION: {question}"
+        context += (
+            "\n\nProvide a grounded, technical analysis without hallucination. "
+            "Reference specific steps and actors."
+        )
+        return context
 
     def reason_over_diagram(
         self,
@@ -192,41 +262,18 @@ class OllamaClient(LLMClient):
         diagram_metadata: Dict,
         failure_scenarios: List[Dict] = None,
     ) -> str:
-        """
-        Query Ollama with diagram and question.
-        
-        Note: Ollama doesn't have native image support in the standard API.
-        You would need to use a vision-capable model and prepare the image accordingly.
-        """
+        """Reason over the diagram. Uses the vision model when an image is given."""
         if failure_scenarios is None:
             failure_scenarios = []
 
-        prompt = f"""
-Analyze this sequence diagram:
-Title: {diagram_metadata.get('title', 'Unknown')}
-Steps: {json.dumps(diagram_metadata.get('sequence_steps', []))}
+        context = self._build_context(question, diagram_metadata, failure_scenarios)
 
-Question: {question}
-
-Provide technical analysis:
-"""
-        
         try:
-            import requests
-            response = requests.post(
-                f"{self.base_url}/api/generate",
-                json={
-                    "model": self.model,
-                    "prompt": prompt,
-                    "stream": False,
-                },
-                timeout=60
-            )
-            
-            if response.status_code == 200:
-                return response.json().get("response", "No response from Ollama")
-            else:
-                return f"Ollama error: {response.status_code}"
+            if diagram_image_base64:
+                return self._generate(
+                    context, self.vision_model, images=[diagram_image_base64]
+                ).strip() or "No response from Ollama"
+            return self._generate(context, self.text_model).strip() or "No response from Ollama"
         except Exception as e:
             return f"Error calling Ollama: {str(e)}"
 
@@ -236,41 +283,43 @@ Provide technical analysis:
         failure_component: str,
         failure_scenarios: List[Dict] = None,
     ) -> Dict:
-        """Analyze failure impact using Ollama."""
+        """Produce a structured failure-impact narrative using the text model."""
         if failure_scenarios is None:
             failure_scenarios = []
 
-        prompt = f"""
-Component failing: {failure_component}
-Sequence steps: {json.dumps(diagram_metadata.get('sequence_steps', []))}
+        prompt = f"""Analyze the failure impact if this component goes down: {failure_component}
 
-Provide impact analysis as JSON:
-{{"component": ..., "affected_steps": [...], "severity": ...}}
-"""
-        
+Sequence steps:
+{json.dumps(diagram_metadata.get('sequence_steps', []), indent=2)}
+
+Known failure patterns:
+{json.dumps(failure_scenarios, indent=2)}
+
+Respond ONLY with JSON in exactly this structure:
+{{
+    "component": "{failure_component}",
+    "failure_type": "what happens when it fails",
+    "affected_steps": [step numbers],
+    "business_impact": "impact on the end user",
+    "recovery_strategy": "how the system can recover",
+    "severity": "CRITICAL|HIGH|MEDIUM|LOW"
+}}"""
+
         try:
-            import requests
-            response = requests.post(
-                f"{self.base_url}/api/generate",
-                json={
-                    "model": self.model,
-                    "prompt": prompt,
-                    "stream": False,
-                },
-                timeout=60
-            )
-            
-            if response.status_code == 200:
-                raw_response = response.json().get("response", "")
-                import re
-                json_match = re.search(r'\{.*\}', raw_response, re.DOTALL)
-                if json_match:
-                    return json.loads(json_match.group())
-                return {"error": "Could not parse response", "raw": raw_response}
-            else:
-                return {"error": f"Ollama error: {response.status_code}"}
+            raw = self._generate(prompt, self.text_model)
+            json_match = re.search(r'\{.*\}', raw, re.DOTALL)
+            if json_match:
+                return json.loads(json_match.group())
+            return {"error": "Could not parse response", "raw": raw}
         except Exception as e:
             return {"error": str(e)}
+
+    def narrate(self, prompt: str) -> str:
+        """Free-form text generation helper (text model)."""
+        try:
+            return self._generate(prompt, self.text_model).strip()
+        except Exception as e:
+            return f"Error calling Ollama: {str(e)}"
 
 
 def get_llm_client() -> LLMClient:

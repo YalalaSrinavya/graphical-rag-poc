@@ -1,348 +1,148 @@
-# Graphical RAG for Sequence Diagrams - POC
+# Graphical RAG for Sequence Diagrams
 
-A proof-of-concept Python system for **Graphical Reasoning over Retrieval-Augmented Generation (RAG)** for sequence diagram analysis. Query an LLM about operational dependencies and failure impacts by retrieving and reasoning over architectural sequence diagrams.
+A **100% local, free** Retrieval-Augmented Generation system that reasons over
+**sequence diagrams**. Ask natural-language questions about operational
+dependencies and failure impacts, and get grounded answers backed by a
+knowledge graph — all running on your machine via [Ollama](https://ollama.com),
+with **no paid APIs**.
 
-## Overview
+Example questions:
+- "If the Bank API goes down, what is the impact on the PhonePe checkout flow?"
+- "Which components in the HDFC login flow would block user access?"
+- "How does the payment flow handle Card Network failures?"
 
-This system answers questions like:
-- **"If the Banking Database goes down, what is the impact on the PhonePe checkout flow?"**
-- **"Which components in the HDFC net banking flow would cause complete system failure?"**
-- **"How does the payment system handle Card Network failures?"**
-
-Instead of text-only RAG, it uses **multimodal retrieval** (image + metadata) and **structured reasoning** over sequence diagrams to provide **grounded, non-hallucinating answers**.
-
-## Architecture
+## How it works
 
 ```
-User Query
-    ↓
-[Query Router] ← Decides which diagram(s) to retrieve
-    ↓
-┌──────────────────────┬──────────────────────┐
-│   Vector DB (Image)  │  Knowledge Graph     │
-│   - Diagram images   │  - Actor dependencies
-│   - Embeddings       │  - Sequence flows
-│                      │  - Failure paths
-└──────────────────────┴──────────────────────┘
-    ↓
-[Retrieved Diagram + Metadata + Graph]
-    ↓
-[LLM Reasoning Engine]
-    ↓
-[Grounded Response + Evidence]
+Your question
+     │
+     ▼
+[nomic-embed-text]  ── embeds query ──►  ChromaDB (semantic retrieval)
+     │                                        │
+     │                              best-matching diagram
+     ▼                                        ▼
+Knowledge Graph (NetworkX + SQLite)   diagram image + metadata
+  - sequence steps & edges                    │
+  - deterministic failure impact              ▼
+     └──────────────►  [llava] sees the diagram + [qwen2.5] reasons
+                                              │
+                                              ▼
+                              Grounded answer + evidence
 ```
 
-### Key Components
+Three local models, each with one job:
 
-1. **Vector Database (ChromaDB)**
-   - Stores sequence diagram images and embeddings
-   - Semantic search by text (actors, actions, tags) or image similarity
-   - Hybrid retrieval strategy
-
-2. **Knowledge Graph (NetworkX + SQLite)**
-   - Nodes: Sequence steps with actor, action, dependencies
-   - Edges: SEQUENCE, PARALLEL, CONDITIONAL, FALLBACK relationships
-   - Failure propagation analysis
-   - Impact assessment
-
-3. **Diagram Processor**
-   - Image validation and metadata extraction
-   - OCR for text extraction (pytesseract)
-   - Multimodal embeddings (mock + production patterns)
-
-4. **LLM Client**
-   - Claude (Anthropic) - recommended for production
-   - Ollama (local) - for offline inference
-   - Multimodal reasoning over images + metadata
+| Model              | Role                                             |
+|--------------------|--------------------------------------------------|
+| `nomic-embed-text` | Embeddings for semantic retrieval                |
+| `llava`            | Vision — reads the diagram image                 |
+| `qwen2.5`          | Text reasoning + structured JSON (failure analysis) |
 
 ## Installation
 
-### Prerequisites
-- Python 3.8+
-- Tesseract (for OCR) - optional but recommended
-  - Ubuntu: `sudo apt-get install tesseract-ocr`
-  - macOS: `brew install tesseract`
-  - Windows: Download from https://github.com/UB-Mannheim/tesseract/wiki
+### 1. Install Ollama and pull the models
+```bash
+# https://ollama.com/download
+ollama pull nomic-embed-text
+ollama pull qwen2.5
+ollama pull llava
+```
+Make sure the Ollama server is running (`ollama serve`, or it runs as a service).
 
-### Setup
+### 2. Install Python dependencies
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 3. (Optional) configure
+Copy `.env.example` to `.env` to override models, the Ollama URL, or thresholds.
+Defaults already target a local Ollama setup.
+
+## Usage
+
+The easiest entry point is the CLI (`app.py`):
 
 ```bash
-# Clone or navigate to project directory
-cd Graphical_RAG_POC
+# Index a sequence-diagram image (PNG/JPG)
+python app.py add path/to/diagram.png --name "PhonePe Checkout Flow" --tags payment,banking
 
-# Install dependencies
-pip install -r requirements.txt
+# List indexed diagrams
+python app.py list
 
-# (Optional) For Claude integration, set API key
-export ANTHROPIC_API_KEY='sk-ant-...'
-
-# (Optional) For local Ollama, ensure it's running
-# ollama run llama2-vision
-```
-
-## Quick Start
-
-### 1. Upload a Sequence Diagram
-
-```python
-from rag_system import get_rag_system
-
-rag = get_rag_system()
-
-# Upload a diagram
-diagram_id = rag.upload_diagram(
-    diagram_name="PhonePe Checkout Flow",
-    image_path="./data/diagrams/phonpe_checkout.png",
-    description="Complete payment flow from app open to success",
-    tags=["payment", "banking", "checkout"]
-)
-```
-
-### 2. Query the System
-
-```python
 # Ask a question
-result = rag.query(
-    question="If the Banking Database goes down, what happens to the checkout flow?",
-    query_type="text"
-)
+python app.py query "If the Bank API goes down, what breaks in the checkout flow?"
 
-print(result.reasoning)
-print(result.grounding_evidence)
+# Analyze the impact of a component failure
+python app.py failure "PhonePe Checkout Flow" "Bank API"
+
+# Interactive chat loop
+python app.py chat
+
+# No arguments → interactive menu
+python app.py
 ```
 
-### 3. Analyze Failure Impact
-
-```python
-impact = rag.analyze_failure_scenario(
-    diagram_id=diagram_id,
-    failed_component="Banking Database"
-)
-
-print(f"Severity: {impact['severity']}")
-print(f"Affected Steps: {impact['affected_steps']}")
-print(f"Recovery Strategy: {impact['recovery_strategy']}")
-```
-
-### Run Demo
-
+Or run the guided end-to-end demo (auto-creates placeholder diagrams):
 ```bash
 python demo.py
 ```
 
-The demo will:
-1. Walk through system initialization
-2. Show diagram upload workflow
-3. Execute sample queries
-4. Perform failure analysis
-5. Display evidence and reasoning
-
-## Configuration
-
-Edit `config.py` to customize:
-
+### Use it from Python
 ```python
-# LLM Provider
-LLM_PROVIDER = "anthropic"  # or "ollama"
-LLM_MODEL = "claude-3-5-sonnet-20241022"
+from rag_system import get_rag_system
 
-# Vector DB
-VECTOR_DB_TYPE = "chroma"
-EMBEDDING_DIMENSION = 384
-
-# Query Settings
-TOP_K_DIAGRAMS = 3
-SIMILARITY_THRESHOLD = 0.7
-```
-
-## File Structure
-
-```
-Graphical_RAG_POC/
-├── config.py                 # Configuration & constants
-├── vector_db.py             # ChromaDB integration
-├── knowledge_graph.py        # NetworkX + SQLite graph
-├── diagram_processor.py      # Image processing & embeddings
-├── llm_client.py            # LLM integrations (Claude, Ollama)
-├── rag_system.py            # Main orchestrator
-├── demo.py                  # Demo script
-├── requirements.txt         # Dependencies
-├── README.md               # This file
-└── data/
-    ├── diagrams/           # Sequence diagram images
-    ├── vector_db/          # ChromaDB persistent storage
-    └── graph_db/           # SQLite knowledge graph
-```
-
-## Advanced Usage
-
-### Custom Diagram Metadata Extraction
-
-Modify `diagram_processor.py` to extract metadata from your specific diagram format:
-
-```python
-def extract_metadata(self, image_path: str) -> Dict:
-    """Extract structured metadata from your diagram."""
-    # Use Vision LLM to parse diagram structure
-    # Return actors, steps, critical paths
-    return {
-        "title": "...",
-        "actors": [...],
-        "sequence_steps": [...],
-        "critical_components": [...]
-    }
-```
-
-### Integrate with Your Database
-
-Replace the mock embeddings in `diagram_processor.py`:
-
-```python
-# Production: Use a real vision model
-from transformers import CLIPProcessor, CLIPModel
-
-model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
-processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
-image = Image.open(image_path)
-inputs = processor(images=image, return_tensors="pt")
-outputs = model(**inputs)
-embedding = outputs.image_embeds[0].detach().numpy().tolist()
-```
-
-### Agentic Diagram Selection
-
-For queries that need to choose between multiple diagrams:
-
-```python
-# Use Claude's function calling to decide which diagram to use
-agent_prompt = f"""
-Available diagrams:
-1. PhonePe Checkout Flow
-2. HDFC Net Banking Login
-3. UPI Transaction Flow
-
-User Question: "{question}"
-
-Which diagram is most relevant? Return JSON with diagram_id and reasoning.
-"""
-
-# Call LLM with function calling
-# Route to appropriate diagram based on response
-```
-
-## Edge Cases & Future Enhancements
-
-### Handled
-- ✓ Multi-diagram retrieval with scoring
-- ✓ Failure path propagation analysis
-- ✓ Grounding evidence tracking
-- ✓ Fallback recovery paths
-
-### TODO
-- [ ] Agentic workflow for diagram disambiguation
-- [ ] Real-time diagram updates and versioning
-- [ ] Constraint satisfaction for complex failure scenarios
-- [ ] Integration with actual system monitoring APIs
-- [ ] Multi-hop reasoning across diagram boundaries
-- [ ] Visual highlighting of failure paths on diagrams
-
-## Customization Points
-
-### 1. Add Your Diagrams
-
-Place sequence diagram images in `data/diagrams/` and register them:
-
-```python
-for image_file in Path("data/diagrams").glob("*.png"):
-    rag.upload_diagram(
-        diagram_name=image_file.stem,
-        image_path=str(image_file),
-        tags=["custom", "sequence"]
-    )
-```
-
-### 2. Customize Failure Scenarios
-
-Edit failure scenario detection in `rag_system.py`:
-
-```python
-# Pre-analyze specific failure types for your diagrams
-self.graph_manager.register_failure_scenario(
-    diagram_id=diagram_id,
-    affected_step=step_id,
-    failure_type="DB_CONNECTION_TIMEOUT",
-    severity="CRITICAL",
-    recovery_path="fallback_cache_layer"
+rag = get_rag_system()
+diagram_id = rag.upload_diagram(
+    diagram_name="PhonePe Checkout Flow",
+    image_path="data/diagrams/phonpe_checkout.png",
+    tags=["payment", "banking"],
 )
+
+result = rag.query("If the Bank API fails, what is the impact?")
+print(result.reasoning)
+print(result.grounding_evidence)
+
+impact = rag.analyze_failure_scenario(diagram_id, "Bank API")
+print(impact["severity"], impact["affected_steps"])
 ```
 
-### 3. Add Domain-Specific Reasoning
+## Project structure
 
-Extend `llm_client.py` with custom prompts:
-
-```python
-def domain_specific_analysis(self, diagram, question):
-    # Add financial domain knowledge
-    # Add banking compliance reasoning
-    # Add regulatory impact assessment
-    pass
+```
+config.py            # Local-model config (env-overridable)
+embeddings.py        # Ollama embeddings (nomic-embed-text) + offline fallback
+diagram_processor.py # Image validation, OCR, llava-based metadata extraction
+vector_db.py         # ChromaDB: stores embeddings + full metadata
+knowledge_graph.py   # NetworkX + SQLite; rehydrates graph on startup
+llm_client.py        # OllamaClient (llava + qwen2.5) and optional ClaudeClient
+rag_system.py        # Orchestrator (upload / query / failure analysis)
+app.py               # Command-line app
+demo.py              # End-to-end demo
+data/                # Generated at runtime (gitignored)
 ```
 
-## Troubleshooting
+## How failure analysis stays grounded
 
-### "chromadb not installed"
-```bash
-pip install chromadb
-```
+`analyze_failure_scenario` does **not** rely on the LLM to compute impact. It:
+1. Finds the steps the failed component participates in.
+2. Uses the **knowledge graph** (`networkx.descendants`) to compute exactly
+   which downstream steps are blocked and whether a critical path is broken.
+3. Then asks `qwen2.5` only to narrate the business impact / recovery — grounded
+   on the deterministic graph result.
 
-### "Tesseract not found"
-Ensure Tesseract is installed:
-- Ubuntu: `sudo apt-get install tesseract-ocr`
-- Check pytesseract config: `pytesseract.pytesseract.pytesseract_cmd = r'C:\Program Files\Tesseract-OCR\tesseract.exe'` (Windows)
+## Notes & tips
 
-### "ANTHROPIC_API_KEY not set"
-```bash
-export ANTHROPIC_API_KEY='sk-ant-...'
-# or in code:
-import os
-os.environ['ANTHROPIC_API_KEY'] = 'sk-ant-...'
-```
-
-### No diagrams retrieved
-- Check similarity threshold in `config.py`
-- Verify diagram metadata extraction is working
-- Ensure tags and description are descriptive enough
-
-## Performance Optimization
-
-For production use:
-
-1. **Vector DB**: Use LanceDB for faster similarity search
-2. **Embedding Model**: Replace mock embeddings with `sentence-transformers`
-3. **Graph Queries**: Add SQLite indexes on frequently queried columns
-4. **LLM Caching**: Cache LLM responses for repeated queries
-5. **Batch Processing**: Process multiple diagrams in parallel
-
-## Contributing
-
-To extend this system:
-
-1. Add new LLM integrations in `llm_client.py`
-2. Implement custom failure analysis in `knowledge_graph.py`
-3. Add domain-specific metadata extraction in `diagram_processor.py`
-4. Create specialized query routers for your use case
-
-## References
-
-- ChromaDB: https://docs.trychroma.com/
-- NetworkX: https://networkx.org/
-- Claude API: https://docs.anthropic.com/
-- Ollama: https://ollama.ai/
+- **Performance:** `llava` reasoning on CPU can take minutes per query; a GPU is
+  much faster. For quick text-only experiments you can set
+  `USE_VISION_METADATA=false` and rely on metadata + `qwen2.5`.
+- **Offline embeddings fallback:** if Ollama is unreachable, embeddings fall
+  back to a non-semantic hash so the app still runs (retrieval quality drops);
+  start Ollama for real retrieval.
+- **Resetting state:** delete `data/vector_db/` and `data/sequence_flows.db` to
+  start fresh (e.g. after changing the embedding model/dimension).
+- **Optional paid backend:** set `LLM_PROVIDER=anthropic` and
+  `pip install anthropic` to use Claude instead of local models.
 
 ## License
-
-MIT License - See LICENSE file for details
-
----
-
-**Built for reasoning over architectural diagrams with grounding in system structure.**
+MIT

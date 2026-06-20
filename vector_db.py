@@ -3,18 +3,15 @@ Vector Database initialization and management using ChromaDB.
 Handles multimodal embeddings for sequence diagram images and metadata.
 """
 import json
-import uuid
-from pathlib import Path
 from typing import Dict, List, Optional, Any
-import hashlib
 
 try:
     import chromadb
-    from chromadb.config import Settings
 except ImportError:
     raise ImportError("chromadb not installed. Run: pip install chromadb")
 
-from config import VECTOR_DB_PATH, EMBEDDING_DIMENSION, TOP_K_DIAGRAMS, SIMILARITY_THRESHOLD
+from config import VECTOR_DB_PATH, TOP_K_DIAGRAMS, SIMILARITY_THRESHOLD
+from embeddings import embed_text
 
 
 class VectorDatabaseManager:
@@ -74,7 +71,10 @@ class VectorDatabaseManager:
         # Ensure image_embedding is a list of floats
         image_embedding = [float(x) for x in image_embedding]
 
-        # Store in diagram collection (image embeddings)
+        # Store in diagram collection (image embeddings).
+        # The FULL structured metadata is persisted as a JSON string so it can
+        # be reconstructed at query time (Chroma metadata values must be
+        # scalars, hence the json.dumps).
         self.diagram_collection.add(
             ids=[diagram_id],
             embeddings=[image_embedding],
@@ -82,14 +82,15 @@ class VectorDatabaseManager:
             metadatas=[{
                 "image_path": image_path,
                 "tags": json.dumps(tags),
-                "num_steps": metadata.get("steps_count", 0),
+                "num_steps": len(metadata.get("sequence_steps", [])),
                 "actors_count": len(metadata.get("actors", [])),
+                "full_metadata": json.dumps(metadata),
             }]
         )
 
         # Create metadata document for text search (concatenate all metadata)
         metadata_text = self._prepare_metadata_text(diagram_name, metadata, tags)
-        metadata_embedding = self._generate_text_embedding(metadata_text)
+        metadata_embedding = embed_text(metadata_text)
 
         self.metadata_collection.add(
             ids=[f"{diagram_id}_metadata"],
@@ -156,7 +157,7 @@ class VectorDatabaseManager:
         Returns:
             List of matching diagrams with scores
         """
-        query_embedding = self._generate_text_embedding(query_text)
+        query_embedding = embed_text(query_text)
 
         results = self.metadata_collection.query(
             query_embeddings=[query_embedding],
@@ -181,16 +182,39 @@ class VectorDatabaseManager:
         return diagrams
 
     def get_diagram_by_id(self, diagram_id: str) -> Optional[Dict[str, Any]]:
-        """Retrieve a specific diagram by ID."""
-        results = self.diagram_collection.get(ids=[diagram_id], include=["embeddings", "metadatas", "documents"])
-        
+        """Retrieve a specific diagram by ID, with full metadata reconstructed."""
+        results = self.diagram_collection.get(ids=[diagram_id], include=["metadatas", "documents"])
+
         if results and results["ids"]:
+            stored = results["metadatas"][0] or {}
+            metadata: Dict[str, Any] = {}
+            if stored.get("full_metadata"):
+                try:
+                    metadata = json.loads(stored["full_metadata"])
+                except json.JSONDecodeError:
+                    metadata = {}
+            # Always expose the image path for multimodal reasoning.
+            metadata["image_path"] = stored.get("image_path", metadata.get("image_path", ""))
             return {
                 "diagram_id": results["ids"][0],
                 "name": results["documents"][0],
-                "metadata": results["metadatas"][0],
+                "metadata": metadata,
             }
         return None
+
+    def list_diagrams(self) -> List[Dict[str, Any]]:
+        """List all indexed diagrams (id, name, image_path)."""
+        results = self.diagram_collection.get(include=["metadatas", "documents"])
+        diagrams = []
+        for idx, diagram_id in enumerate(results.get("ids", [])):
+            meta = results["metadatas"][idx] or {}
+            diagrams.append({
+                "diagram_id": diagram_id,
+                "name": results["documents"][idx],
+                "image_path": meta.get("image_path", ""),
+                "num_steps": meta.get("num_steps", 0),
+            })
+        return diagrams
 
     def delete_diagram(self, diagram_id: str) -> bool:
         """Delete a diagram and its metadata."""
@@ -218,42 +242,17 @@ class VectorDatabaseManager:
         
         if "critical_components" in metadata:
             parts.append(f"Critical Components: {', '.join(metadata['critical_components'])}")
-        
+
+        for step in metadata.get("sequence_steps", []):
+            parts.append(
+                f"{step.get('from', '')} {step.get('to', '')} {step.get('action', '')}"
+            )
+
         if tags:
             parts.append(f"Tags: {', '.join(tags)}")
         
         return " ".join(parts)
 
-    @staticmethod
-    def _generate_text_embedding(text: str) -> List[float]:
-        """
-        Generate embedding for text using a lightweight model.
-        For POC, we use a simple hash-based embedding. 
-        In production, replace with SentenceTransformer or HuggingFace.
-        
-        TODO: Replace with actual embedding model:
-        from sentence_transformers import SentenceTransformer
-        model = SentenceTransformer('all-MiniLM-L6-v2')
-        embedding = model.encode(text).tolist()
-        """
-        # Simple mock: hash text and generate pseudo-embedding
-        hash_obj = hashlib.sha256(text.encode())
-        hash_bytes = hash_obj.digest()
-        
-        # Convert hash bytes to a 384-dimensional vector
-        embedding = []
-        for i in range(0, len(hash_bytes), 2):
-            if i + 1 < len(hash_bytes):
-                val = (hash_bytes[i] + hash_bytes[i + 1]) / 256.0
-                embedding.append(val - 0.5)  # Normalize to [-0.5, 0.5]
-        
-        # Pad or truncate to EMBEDDING_DIMENSION
-        if len(embedding) < EMBEDDING_DIMENSION:
-            embedding.extend([0.0] * (EMBEDDING_DIMENSION - len(embedding)))
-        else:
-            embedding = embedding[:EMBEDDING_DIMENSION]
-        
-        return embedding
 
 
 # Singleton instance

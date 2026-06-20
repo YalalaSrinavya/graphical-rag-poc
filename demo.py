@@ -12,6 +12,26 @@ from rag_system import get_rag_system
 from config import DIAGRAMS_DIR
 
 
+def _ensure_sample_image(image_path: Path, label: str):
+    """Create a simple placeholder diagram image if it doesn't exist.
+
+    Metadata for the known demo diagrams is provided by the diagram processor,
+    so even a placeholder image lets the full pipeline run end-to-end offline.
+    """
+    if image_path.exists():
+        return
+    try:
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (480, 200), "white")
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([5, 5, 475, 195], outline="black")
+        draw.text((20, 90), f"[sample diagram] {label}", fill="black")
+        img.save(image_path)
+        print(f"  Created placeholder image: {image_path}")
+    except Exception as e:
+        print(f"  Could not create placeholder image ({e}).")
+
+
 def demo_usage():
     """
     Complete demo of the Graphical RAG system.
@@ -48,14 +68,10 @@ def demo_usage():
     for diagram_info in diagrams_to_upload:
         try:
             image_path = DIAGRAMS_DIR / diagram_info["image_filename"]
-            
-            # Check if image exists; create a placeholder if it doesn't
-            if not image_path.exists():
-                print(f"⚠ Image not found: {image_path}")
-                print(f"  To use this demo fully, add diagram images to: {DIAGRAMS_DIR}/")
-                print(f"  For now, we'll simulate the indexing process.\n")
-                continue
-            
+
+            # Auto-create a placeholder image so the demo always runs offline.
+            _ensure_sample_image(image_path, diagram_info["name"])
+
             print(f"\nUploading: {diagram_info['name']}")
             diagram_id = rag.upload_diagram(
                 diagram_name=diagram_info["name"],
@@ -183,19 +199,20 @@ def test_imports():
         "chromadb": "Vector database",
         "networkx": "Knowledge graph",
         "PIL": "Image processing",
+        "requests": "Ollama HTTP client",
+        "dotenv": "Config loading",
         "pytesseract": "OCR (optional)",
-        "anthropic": "Claude API (optional for full reasoning)",
     }
-    
+
     for module, purpose in dependencies.items():
         try:
             __import__(module)
-            print(f"✓ {module:20} - {purpose}")
+            print(f"OK  {module:14} - {purpose}")
         except ImportError:
-            print(f"✗ {module:20} - {purpose} (NOT INSTALLED)")
-    
-    print("\nTo install missing dependencies:")
-    print("  pip install chromadb networkx pillow pytesseract anthropic")
+            print(f"--  {module:14} - {purpose} (NOT INSTALLED)")
+
+    print("\nTo install dependencies:  pip install -r requirements.txt")
+    print("Local models (Ollama):    ollama pull nomic-embed-text qwen2.5 llava")
 
 
 if __name__ == "__main__":
